@@ -1,5 +1,4 @@
 # Cache
-/tmp/claude-pulse-cache.json
 *.cache
 
 # macOS

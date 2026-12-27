@@ -1,6 +1,6 @@
 #!/bin/bash
 # <bitbar.title>Claude Pulse</bitbar.title>
-# <bitbar.version>v1.7</bitbar.version>
+# <bitbar.version>v1.8</bitbar.version>
 # <bitbar.author>G + Sage + Forge</bitbar.author>
 # <bitbar.author.github>ghayyath</bitbar.author.github>
 # <bitbar.desc>Shows Claude subscription usage (Session, Weekly, and per-model limits like Fable) in menu bar</bitbar.desc>
@@ -9,8 +9,13 @@
 # <swiftbar.hideDisablePlugin>true</swiftbar.hideDisablePlugin>
 
 # ─── Config ───────────────────────────────────────────────────────
-CACHE_FILE="/tmp/claude-pulse-cache.json"
+# Private to this account: the cache is never kept in a shared folder.
+CACHE_DIR="$HOME/Library/Caches/claude-pulse"
+CACHE_FILE="$CACHE_DIR/usage.json"
+BACKOFF_FILE="$CACHE_DIR/backoff"      # "<retry at, epoch> <rate limits in a row>"
 CACHE_MAX_AGE=60
+BACKOFF_BASE=600                       # doubles each time, up to BACKOFF_MAX
+BACKOFF_MAX=3600
 API_URL="https://api.anthropic.com/api/oauth/usage"
 API_BETA="oauth-2025-04-20"
 KEYCHAIN_SERVICE="Claude Code-credentials"
@@ -46,6 +51,7 @@ get_color() {
 make_bar() {
     local pct=$1
     local width=15
+    [ "$pct" -gt 100 ] && pct=100
     local filled=$(( pct * width / 100 ))
     # Ensure at least 1 filled block when usage > 0
     if [ "$pct" -gt 0 ] 2>/dev/null && [ "$filled" -eq 0 ]; then
@@ -58,38 +64,33 @@ make_bar() {
     echo -n "$bar"
 }
 
-time_remaining() {
-    local reset_ts="$1"
-    if [ -z "$reset_ts" ] || [ "$reset_ts" = "null" ]; then
-        echo -n ""
-        return
+# Prints the epoch of an ISO 8601 timestamp, or nothing if it can't be read.
+# The value is passed as an argument so it is never run as code.
+to_epoch() {
+    [ -z "$1" ] || [ "$1" = "null" ] && return
+    python3 -I -c '
+import sys
+from datetime import datetime
+try: print(int(datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00")).timestamp()))
+except Exception: pass
+' "$1" 2>/dev/null
+}
+
+format_age() {
+    local age=$1
+    if [ "$age" -lt 60 ]; then
+        echo "${age}s ago"
+    elif [ "$age" -lt 3600 ]; then
+        echo "$(( age / 60 ))m ago"
+    elif [ "$age" -lt 86400 ]; then
+        echo "$(( age / 3600 ))h ago"
+    else
+        echo "$(( age / 86400 ))d ago"
     fi
+}
 
-    local reset_epoch
-    reset_epoch=$(python3 -c "
-from datetime import datetime, timezone
-try:
-    ts = '$reset_ts'.replace('Z', '+00:00')
-    dt = datetime.fromisoformat(ts)
-    print(int(dt.timestamp()))
-except:
-    print(0)
-" 2>/dev/null)
-
-    if [ -z "$reset_epoch" ] || [ "$reset_epoch" = "0" ]; then
-        echo "?"
-        return
-    fi
-
-    local now_epoch
-    now_epoch=$(date +%s)
-    local diff=$(( reset_epoch - now_epoch ))
-
-    if [ "$diff" -le 0 ]; then
-        echo "now"
-        return
-    fi
-
+format_remaining() {
+    local diff=$1
     local days=$(( diff / 86400 ))
     local hours=$(( (diff % 86400) / 3600 ))
     local mins=$(( (diff % 3600) / 60 ))
@@ -101,6 +102,32 @@ except:
     else
         echo "${mins}m"
     fi
+}
+
+# Reads a usage reply on stdin. Prefers the generic `limits` array (session,
+# weekly, and per-model scoped limits like Fable), falling back to the legacy
+# five_hour/seven_day fields. One TSV row per limit: label, percent, resets_at.
+# A percentage that is missing or not a number is "?", never 0. Prints nothing
+# if no percentage at all can be read.
+parse_limits() {
+    jq -r '
+        def pct: if type == "number" and . >= 0 then round else "?" end;
+        def clean: tostring | gsub("[|\\t\\r\\n]"; " ");
+        [ if (.limits | type) == "array" and (.limits | length) > 0 then
+              .limits[] | [
+                  (if .kind == "session" then "Session"
+                   elif .kind == "weekly_all" then "Weekly"
+                   else (.scope.model.display_name // .scope.surface.display_name // .kind // "Limit") end | clean),
+                  (.percent | pct),
+                  (.resets_at // "null" | clean)
+              ]
+          else
+              ([ "Session", .five_hour.utilization, .five_hour.resets_at ],
+               [ "Weekly", .seven_day.utilization, .seven_day.resets_at ],
+               (if .seven_day_sonnet then [ "Sonnet", .seven_day_sonnet.utilization, .seven_day_sonnet.resets_at ] else empty end))
+              | [ .[0], (.[1] | pct), (.[2] // "null" | clean) ]
+          end ]
+        | if any(.[]; .[1] != "?") then .[] | @tsv else empty end' 2>/dev/null
 }
 
 error_state() {
@@ -150,134 +177,149 @@ if [ -z "$TOKEN" ]; then
     error_state "Invalid credentials" "OAuth token not found in Keychain"
 fi
 
+NOW=$(date +%s)
 TOKEN_STALE=false
-NOW_MS=$(( $(date +%s) * 1000 ))
-if [ "$EXPIRES_AT" -gt 0 ] 2>/dev/null && [ "$EXPIRES_AT" -lt "$NOW_MS" ] 2>/dev/null; then
+if [ "$EXPIRES_AT" -gt 0 ] 2>/dev/null && [ "$EXPIRES_AT" -lt $(( NOW * 1000 )) ] 2>/dev/null; then
     # Expired token: Claude Code refreshes it next time it runs. Show the
     # last known numbers meanwhile instead of touching its login.
     TOKEN_STALE=true
-    if [ -f "$CACHE_FILE" ]; then
-        USAGE_JSON=$(cat "$CACHE_FILE" 2>/dev/null)
-        CACHE_AGE=$(( $(date +%s) - $(stat -f "%m" "$CACHE_FILE" 2>/dev/null || echo 0) ))
-        USE_CACHE=true
-    else
-        error_state "Token expired" "Open Claude Code to refresh"
-    fi
 fi
 
 # ─── Fetch Usage Data (with cache) ───────────────────────────────
+# Only a fresh, readable reply is ever written to the cache, so the file's
+# modification time is always the age of the numbers inside it.
 
-if [ -z "$USE_CACHE" ]; then
-    USE_CACHE=false
-fi
-if [ -z "$USAGE_JSON" ]; then
-    USAGE_JSON=""
-fi
-if [ -z "$CACHE_AGE" ]; then
-    CACHE_AGE=0
+umask 077
+mkdir -p "$CACHE_DIR" 2>/dev/null && chmod 700 "$CACHE_DIR" 2>/dev/null
+
+CACHED_ROWS=""
+CACHE_AGE=0
+if [ -f "$CACHE_FILE" ]; then
+    CACHED_ROWS=$(parse_limits < "$CACHE_FILE")
+    CACHE_AGE=$(( NOW - $(stat -f "%m" "$CACHE_FILE" 2>/dev/null || echo 0) ))
+    [ "$CACHE_AGE" -lt 0 ] && CACHE_AGE=0
 fi
 
-if [ "$USE_CACHE" = false ]; then
-    if [ -f "$CACHE_FILE" ]; then
-        CACHE_AGE=$(( $(date +%s) - $(stat -f "%m" "$CACHE_FILE" 2>/dev/null || echo 0) ))
-        if [ "$CACHE_AGE" -lt "$CACHE_MAX_AGE" ]; then
-            USAGE_JSON=$(cat "$CACHE_FILE" 2>/dev/null)
-            USE_CACHE=true
-        fi
+RETRY_AT=0
+RATE_LIMITS=0
+if [ -f "$BACKOFF_FILE" ]; then
+    read -r RETRY_AT RATE_LIMITS < "$BACKOFF_FILE" 2>/dev/null
+    [[ "$RETRY_AT" =~ ^[0-9]+$ ]] || RETRY_AT=0
+    [[ "$RATE_LIMITS" =~ ^[0-9]+$ ]] || RATE_LIMITS=0
+fi
+
+# Show the last known numbers, marked as old, or explain why there are none.
+# Args: short reason, detail for when nothing is cached.
+use_old() {
+    if [ -z "$CACHED_ROWS" ]; then
+        error_state "$1" "$2"
     fi
-fi
+    LIMIT_ROWS=$CACHED_ROWS
+    STALE=true
+    STALE_REASON=$1
+}
 
-if [ "$USE_CACHE" = false ]; then
-    USAGE_JSON=$(curl -s --max-time 10 "$API_URL" \
-        -H "Authorization: Bearer $TOKEN" \
+retry_note() {
+    echo "Trying again after $(date -r "$RETRY_AT" "+%-I:%M %p")"
+}
+
+LIMIT_ROWS=""
+STALE=false
+STALE_REASON=""
+AGE=0
+
+if [ "$TOKEN_STALE" = true ]; then
+    use_old "Token expired" "Open Claude Code to refresh"
+    AGE=$CACHE_AGE
+elif [ -n "$CACHED_ROWS" ] && [ "$CACHE_AGE" -lt "$CACHE_MAX_AGE" ]; then
+    LIMIT_ROWS=$CACHED_ROWS
+    AGE=$CACHE_AGE
+elif [ "$RETRY_AT" -gt "$NOW" ]; then
+    use_old "Rate limited" "$(retry_note)"
+    AGE=$CACHE_AGE
+else
+    HEADERS=$(mktemp "$CACHE_DIR/headers.XXXXXX" 2>/dev/null || echo /dev/null)
+    # The token goes in on stdin so it never appears in the process list.
+    RESPONSE=$(printf 'Authorization: Bearer %s\n' "$TOKEN" | curl -s --max-time 10 "$API_URL" \
+        -H @- \
         -H "anthropic-beta: $API_BETA" \
         -H "Content-Type: application/json" \
         -H "Accept: application/json" \
+        -D "$HEADERS" \
+        -w '\n%{http_code}' \
         2>/dev/null)
+    HTTP_CODE=${RESPONSE##*$'\n'}
+    BODY=${RESPONSE%$'\n'*}
+    RETRY_AFTER=$(sed -n 's/^[Rr]etry-[Aa]fter: *\([0-9][0-9]*\).*$/\1/p' "$HEADERS" 2>/dev/null | tail -1)
+    [ "$HEADERS" != /dev/null ] && rm -f "$HEADERS"
 
-    if echo "$USAGE_JSON" | jq -e '.error' &>/dev/null; then
-        ERROR_TYPE=$(echo "$USAGE_JSON" | jq -r '.error.type // ""' 2>/dev/null)
+    ERROR_TYPE=$(echo "$BODY" | jq -r '.error.type // empty' 2>/dev/null)
+    ERROR_MSG=$(echo "$BODY" | jq -r '.error.message // empty' 2>/dev/null | tr '|\n' '  ')
 
-        # Rate limit — not an auth problem, fall back to cache
-        if [ "$ERROR_TYPE" = "rate_limit_error" ]; then
-            if [ -f "$CACHE_FILE" ]; then
-                USAGE_JSON=$(cat "$CACHE_FILE")
-                CACHE_AGE=$(( $(date +%s) - $(stat -f "%m" "$CACHE_FILE" 2>/dev/null || echo 0) ))
-                USE_CACHE=true
-            else
-                error_state "Rate limited" "Try again in a few minutes"
-            fi
-        elif [ "$ERROR_TYPE" = "authentication_error" ]; then
-            TOKEN_STALE=true
+    if [ "$HTTP_CODE" = 429 ] || [ "$ERROR_TYPE" = "rate_limit_error" ]; then
+        RATE_LIMITS=$(( 10#$RATE_LIMITS + 1 ))
+        WAIT=$BACKOFF_BASE
+        for ((i=1; i<RATE_LIMITS && WAIT<BACKOFF_MAX; i++)); do WAIT=$(( WAIT * 2 )); done
+        [ "$WAIT" -gt "$BACKOFF_MAX" ] && WAIT=$BACKOFF_MAX
+        # Anthropic may ask for longer than that
+        if [ -n "$RETRY_AFTER" ] && [ "$(( 10#$RETRY_AFTER ))" -gt "$WAIT" ]; then
+            WAIT=$(( 10#$RETRY_AFTER ))
         fi
-
-        # Still have an error after handling? Fall back to cache or error out
-        if echo "$USAGE_JSON" | jq -e '.error' &>/dev/null; then
-            ERROR_MSG=$(echo "$USAGE_JSON" | jq -r '.error.message // "Unknown API error"' 2>/dev/null)
-            if [ -f "$CACHE_FILE" ]; then
-                USAGE_JSON=$(cat "$CACHE_FILE")
-                CACHE_AGE=$(( $(date +%s) - $(stat -f "%m" "$CACHE_FILE" 2>/dev/null || echo 0) ))
-                USE_CACHE=true
-            elif [ "$TOKEN_STALE" = true ]; then
-                error_state "Token expired" "Open Claude Code to refresh"
-            else
-                error_state "API Error" "$ERROR_MSG"
-            fi
-        else
-            echo "$USAGE_JSON" > "$CACHE_FILE"
-        fi
-    elif [ -z "$USAGE_JSON" ] || ! echo "$USAGE_JSON" | jq -e '.' &>/dev/null; then
-        if [ -f "$CACHE_FILE" ]; then
-            USAGE_JSON=$(cat "$CACHE_FILE")
-            CACHE_AGE=$(( $(date +%s) - $(stat -f "%m" "$CACHE_FILE" 2>/dev/null || echo 0) ))
-            USE_CACHE=true
-        else
-            error_state "Cannot reach Anthropic" "Check your internet connection"
-        fi
+        RETRY_AT=$(( NOW + WAIT ))
+        echo "$RETRY_AT $RATE_LIMITS" > "$BACKOFF_FILE" 2>/dev/null
+        use_old "Rate limited" "$(retry_note)"
+        AGE=$CACHE_AGE
+    elif [ "$HTTP_CODE" = 401 ] || [ "$ERROR_TYPE" = "authentication_error" ]; then
+        TOKEN_STALE=true
+        use_old "Token expired" "Open Claude Code to refresh"
+        AGE=$CACHE_AGE
+    elif [ -z "$HTTP_CODE" ] || [ "$HTTP_CODE" = 000 ]; then
+        use_old "Cannot reach Anthropic" "Check your internet connection"
+        AGE=$CACHE_AGE
+    elif [ -n "$ERROR_TYPE$ERROR_MSG" ] || [ "$HTTP_CODE" != 200 ]; then
+        use_old "API error" "${ERROR_MSG:-HTTP $HTTP_CODE}"
+        AGE=$CACHE_AGE
     else
-        echo "$USAGE_JSON" > "$CACHE_FILE"
+        LIMIT_ROWS=$(echo "$BODY" | parse_limits)
+        if [ -z "$LIMIT_ROWS" ]; then
+            use_old "Unexpected API response" "No usage limits found"
+            AGE=$CACHE_AGE
+        else
+            rm -f "$BACKOFF_FILE"
+            if TMP_CACHE=$(mktemp "$CACHE_DIR/usage.XXXXXX" 2>/dev/null); then
+                echo "$BODY" > "$TMP_CACHE" && mv -f "$TMP_CACHE" "$CACHE_FILE"
+            fi
+        fi
     fi
 fi
 
-# ─── Parse Usage Data ────────────────────────────────────────────
-# Prefer the generic `limits` array (session, weekly, and per-model scoped
-# limits like Fable). Fall back to the legacy five_hour/seven_day fields.
-# Output: one TSV row per limit → label, percent, resets_at
-
-LIMIT_ROWS=$(echo "$USAGE_JSON" | jq -r '
-    if (.limits | type) == "array" and (.limits | length) > 0 then
-        .limits[] | [
-            (if .kind == "session" then "Session"
-             elif .kind == "weekly_all" then "Weekly"
-             else (.scope.model.display_name // .scope.surface.display_name // .kind) end),
-            (.percent // 0 | round),
-            (.resets_at // "null")
-        ]
-    else
-        ([ "Session", .five_hour.utilization, .five_hour.resets_at ],
-         [ "Weekly", .seven_day.utilization, .seven_day.resets_at ],
-         (if .seven_day_sonnet then [ "Sonnet", .seven_day_sonnet.utilization, .seven_day_sonnet.resets_at ] else empty end))
-        | [ .[0], (.[1] // 0 | round), (.[2] // "null") ]
-    end | @tsv' 2>/dev/null)
-
-if [ -z "$LIMIT_ROWS" ]; then
-    error_state "Unexpected API response" "No usage limits found"
+# An old number whose window has since reset is wrong, so don't show it at all.
+if [ "$STALE" = true ]; then
+    CHECKED=""
+    while IFS=$'\t' read -r label pct reset; do
+        epoch=$(to_epoch "$reset")
+        if [ -n "$epoch" ] && [ "$epoch" -le "$NOW" ]; then
+            pct="?"
+            reset="passed"
+        fi
+        CHECKED+="$label"$'\t'"$pct"$'\t'"$reset"$'\n'
+    done <<< "$LIMIT_ROWS"
+    LIMIT_ROWS=${CHECKED%$'\n'}
 fi
 
 # Reset label: "2h 56m · 11:29 AM" (same day) or "1d 13h · Sun 10:59 PM"
 reset_label() {
     local reset_ts="$1"
-    local remaining
-    remaining=$(time_remaining "$reset_ts")
-    [ -z "$remaining" ] && return
+    [ -z "$reset_ts" ] || [ "$reset_ts" = "null" ] && return
     local epoch
-    epoch=$(python3 -c "
-from datetime import datetime
-try: print(int(datetime.fromisoformat('$reset_ts'.replace('Z', '+00:00')).timestamp()))
-except: print(0)
-" 2>/dev/null)
-    if [ -z "$epoch" ] || [ "$epoch" = "0" ] || [ "$remaining" = "now" ]; then
-        echo "$remaining"
+    epoch=$(to_epoch "$reset_ts")
+    if [ -z "$epoch" ]; then
+        echo "?"
+        return
+    fi
+    local diff=$(( epoch - NOW ))
+    if [ "$diff" -le 0 ]; then
+        echo "now"
         return
     fi
     local clock
@@ -286,13 +328,13 @@ except: print(0)
     else
         clock=$(date -r "$epoch" "+%a %-I:%M %p")
     fi
-    echo "$remaining · $clock"
+    echo "$(format_remaining "$diff") · $clock"
 }
 
 # ─── Build Display ───────────────────────────────────────────────
 
 # Menu bar: session % as primary; append the worst other limit if ≥75%
-SESSION_PCT=0
+SESSION_PCT="?"
 WORST_OTHER=0
 while IFS=$'\t' read -r label pct reset; do
     if [ "$label" = "Session" ]; then
@@ -302,24 +344,28 @@ while IFS=$'\t' read -r label pct reset; do
     fi
 done <<< "$LIMIT_ROWS"
 
-MENU_COLOR=$(get_color "$SESSION_PCT")
-MENU_TEXT="◉ ${SESSION_PCT}%"
+if [ "$SESSION_PCT" = "?" ]; then
+    MENU_TEXT="◉ ?"
+    MENU_COLOR=$DIM
+else
+    MENU_TEXT="◉ ${SESSION_PCT}%"
+    MENU_COLOR=$(get_color "$SESSION_PCT")
+fi
 if [ "$WORST_OTHER" -ge 75 ] 2>/dev/null; then
-    MENU_TEXT="◉ ${SESSION_PCT}%·${WORST_OTHER}%"
-    if [ "$SESSION_PCT" -lt "$WORST_OTHER" ]; then
+    MENU_TEXT="${MENU_TEXT}·${WORST_OTHER}%"
+    if [ "$SESSION_PCT" = "?" ] || [ "$SESSION_PCT" -lt "$WORST_OTHER" ]; then
         MENU_COLOR=$(get_color "$WORST_OTHER")
     fi
 fi
+# Old numbers are grey and flagged, so they can't pass as live
+if [ "$STALE" = true ]; then
+    MENU_TEXT="$MENU_TEXT ⚠"
+    MENU_COLOR=$DIM
+fi
 
 # Updated timestamp
-if [ "$USE_CACHE" = true ] && [ "$CACHE_AGE" -gt 0 ]; then
-    if [ "$CACHE_AGE" -lt 60 ]; then
-        UPDATED="${CACHE_AGE}s ago"
-    elif [ "$CACHE_AGE" -lt 3600 ]; then
-        UPDATED="$(( CACHE_AGE / 60 ))m ago"
-    else
-        UPDATED="$(( CACHE_AGE / 3600 ))h ago"
-    fi
+if [ "$AGE" -gt 0 ]; then
+    UPDATED=$(format_age "$AGE")
 else
     UPDATED="just now"
 fi
@@ -348,20 +394,40 @@ printf 'CLAUDE PULSE · %s | size=12 color=%s\n' "$SUB_LABEL" "$WHITE"
 printf 'Updated %s | size=10 color=%s\n' "$UPDATED" "$FAINT"
 if [ "$TOKEN_STALE" = true ]; then
     printf 'Token expired · open Claude Code to refresh | size=10 color=%s\n' "$YELLOW"
+elif [ "$STALE_REASON" = "Rate limited" ]; then
+    printf 'Old numbers · rate limited. %s | size=10 color=%s\n' "$(retry_note)" "$YELLOW"
+elif [ "$STALE" = true ]; then
+    printf 'Old numbers · %s | size=10 color=%s\n' "$STALE_REASON" "$YELLOW"
 fi
 
 # One row per limit: label + bar + percentage, then reset line
 while IFS=$'\t' read -r label pct reset; do
     printf '%s\n' "---"
-    color=$(get_color "$pct")
-    printf '%-8.8s %s  %s | font=Menlo size=12 color=%s trim=false\n' \
-        "$label" "$(make_bar "$pct")" "$(printf "%3s%%" "$pct")" "$color"
-    when=$(reset_label "$reset")
-    if [ -n "$when" ]; then
-        printf '         Resets in %s | font=Menlo size=10 color=%s trim=false\n' "$when" "$DIM"
+    if [ "$pct" = "?" ]; then
+        color=$DIM
+        bar=$(make_bar 0)
+        shown="   ?"
     else
-        printf '         No active window | font=Menlo size=10 color=%s trim=false\n' "$DIM"
+        color=$(get_color "$pct")
+        bar=$(make_bar "$pct")
+        shown=$(printf "%3s%%" "$pct")
     fi
+    [ "$STALE" = true ] && color=$DIM
+    printf '%-8.8s %s  %s | font=Menlo size=12 color=%s trim=false\n' \
+        "$label" "$bar" "$shown" "$color"
+    if [ "$reset" = "passed" ]; then
+        note="Reset since last update"
+    else
+        when=$(reset_label "$reset")
+        if [ "$pct" = "?" ]; then
+            note="Couldn't read this limit"
+        elif [ -n "$when" ]; then
+            note="Resets in $when"
+        else
+            note="No active window"
+        fi
+    fi
+    printf '         %s | font=Menlo size=10 color=%s trim=false\n' "$note" "$DIM"
 done <<< "$LIMIT_ROWS"
 
 printf '%s\n' "---"

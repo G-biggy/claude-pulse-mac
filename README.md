@@ -82,6 +82,7 @@ Removes the symlink from the SwiftBar plugins directory. Does not touch SwiftBar
 4. Formats the data as a SwiftBar menu bar plugin
 5. Auto-refreshes every 5 minutes
 6. Never refreshes the token or writes to the Keychain. Claude Code owns its login; if the token has expired, the menu shows the last known numbers and asks you to open Claude Code
+7. Marks old numbers as old: if a refresh fails, the menu bar turns grey with `⚠`, and a limit that has reset since shows `?`. After a rate limit it waits at least 10 minutes before asking again, longer if it keeps happening
 
 No tokens are stored outside of macOS Keychain. No data is sent anywhere except Anthropic’s API.
 
@@ -123,7 +124,7 @@ claude-pulse-mac/
 - OAuth tokens are read from macOS Keychain — never stored in plain text files
 - The token is never transmitted anywhere except directly to Anthropic’s servers over HTTPS
 - No analytics, no tracking, no telemetry — the script talks to exactly one domain: `anthropic.com`
-- API responses are cached locally at `/tmp/claude-pulse-cache.json` with a 60-second TTL
+- API responses are cached at `~/Library/Caches/claude-pulse/`, readable only by your account, and reused for 60 seconds
 
 ## Troubleshooting
 
