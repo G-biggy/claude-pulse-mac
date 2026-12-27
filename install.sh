@@ -96,16 +96,16 @@ fi
 
 if pgrep -x "SwiftBar" >/dev/null; then
     say "✅ SwiftBar is running"
-    RESTART_HINT="quit SwiftBar, open it again, and"
+    HINT="Quit SwiftBar, open it again, and check"
 else
     open -a SwiftBar || fail "The plugin is linked, but SwiftBar did not open." \
         "Open it from Applications."
     say "✅ SwiftBar started"
-    RESTART_HINT=""
+    HINT="Check"
 fi
 
 echo ""
 say "Installed. Look for ◉ in your menu bar."
-say "Not there? ${RESTART_HINT:+$RESTART_HINT }check System Settings > Menu Bar allows SwiftBar."
+say "Not there? $HINT System Settings > Menu Bar allows SwiftBar."
 say "More in README.md under Troubleshooting."
 echo ""
