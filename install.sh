@@ -1,96 +1,111 @@
 #!/bin/bash
-set -e
+# Links Claude Pulse into SwiftBar. Safe to run again.
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+PLUGIN="$SCRIPT_DIR/claude-pulse.5m.sh"
+KEYCHAIN_SERVICE="Claude Code-credentials"
+
+say()  { printf '  %s\n' "$@"; }
+fail() { echo ""; say "❌ $1"; shift; [ $# -gt 0 ] && say "$@"; echo ""; exit 1; }
+
+has_swiftbar() {
+    local app
+    for app in ${SWIFTBAR_APP:-"/Applications/SwiftBar.app" "$HOME/Applications/SwiftBar.app"}; do
+        [ -d "$app" ] && return 0
+    done
+    return 1
+}
+
+# Args: what is missing, then the brew arguments that install it
+brew_install() {
+    local name=$1; shift
+    command -v brew &>/dev/null || fail "$name is missing, and so is Homebrew, which installs it." \
+        "Get Homebrew from https://brew.sh, then run ./install.sh again."
+    say "📦 Installing $name with Homebrew..."
+    brew install "$@" || fail "Homebrew could not install $name." \
+        "Its message is above. Fix that, then run ./install.sh again."
+    say "✅ $name installed"
+}
 
 echo ""
-echo "  \U0001FAC0 Claude Pulse \u2014 Menu Bar Usage Monitor"
-echo "  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500"
+say "Claude Pulse: Claude usage in your menu bar"
+say "This installs jq and SwiftBar if missing, then links the plugin into SwiftBar."
 echo ""
 
-# \u2500\u2500\u2500 1. Check/install jq \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+[ "$(uname)" = "Darwin" ] || fail "Claude Pulse only runs on macOS."
+[ -f "$PLUGIN" ] || fail "claude-pulse.5m.sh is not next to this installer." \
+    "Download the whole project and run ./install.sh from inside it."
 
 if command -v jq &>/dev/null; then
-    echo "  \u2705 jq found"
+    say "✅ jq found"
 else
-    echo "  \U0001F4E6 Installing jq..."
-    brew install jq
-    echo "  \u2705 jq installed"
+    brew_install jq jq
 fi
 
-# \u2500\u2500\u2500 2. Check/install SwiftBar \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
-
-if [ -d "/Applications/SwiftBar.app" ]; then
-    echo "  \u2705 SwiftBar found"
+if has_swiftbar; then
+    say "✅ SwiftBar found"
 else
-    echo "  \U0001F4E6 Installing SwiftBar..."
-    brew install --cask swiftbar
-    echo "  \u2705 SwiftBar installed"
+    brew_install SwiftBar --cask swiftbar
 fi
 
-# \u2500\u2500\u2500 3. Configure SwiftBar plugins directory \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
-
-SWIFTBAR_PLUGIN_DIR=$(defaults read com.ameba.SwiftBar PluginDirectory 2>/dev/null || echo "")
-
-if [ -z "$SWIFTBAR_PLUGIN_DIR" ]; then
-    SWIFTBAR_PLUGIN_DIR="$HOME/Library/Application Support/SwiftBar/plugins"
-    mkdir -p "$SWIFTBAR_PLUGIN_DIR"
-    defaults write com.ameba.SwiftBar PluginDirectory "$SWIFTBAR_PLUGIN_DIR"
-    echo "  \U0001F4C1 Plugin directory set: $SWIFTBAR_PLUGIN_DIR"
+if python3 -I -c 'pass' &>/dev/null; then
+    say "✅ python3 found"
 else
-    echo "  \u2705 Plugin directory: $SWIFTBAR_PLUGIN_DIR"
+    say "⚠️  python3 is not working, so reset times will show as '?'." \
+        "    To get it, run: xcode-select --install"
 fi
 
-# \u2500\u2500\u2500 4. Install plugin \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+# ─── Link the plugin ─────────────────────────────────────────────
 
-chmod +x "$SCRIPT_DIR/claude-pulse.5m.sh"
-ln -sf "$SCRIPT_DIR/claude-pulse.5m.sh" "$SWIFTBAR_PLUGIN_DIR/claude-pulse.5m.sh"
-echo "  \u2705 Plugin linked"
+PLUGIN_DIR=$(defaults read com.ameba.SwiftBar PluginDirectory 2>/dev/null)
+if [ -z "$PLUGIN_DIR" ]; then
+    PLUGIN_DIR="$HOME/Library/Application Support/SwiftBar/plugins"
+    defaults write com.ameba.SwiftBar PluginDirectory "$PLUGIN_DIR" \
+        || fail "Could not tell SwiftBar where its plugins folder is." \
+            "Open SwiftBar, choose a plugins folder, then run ./install.sh again."
+fi
+mkdir -p "$PLUGIN_DIR" || fail "Could not create the plugins folder: $PLUGIN_DIR"
+say "📁 SwiftBar plugins folder: $PLUGIN_DIR"
 
-# \u2500\u2500\u2500 5. Verify Claude Code credentials \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
-
-if security find-generic-password -s "Claude Code-credentials" &>/dev/null; then
-    SUB_TYPE=$(security find-generic-password -s "Claude Code-credentials" -w 2>/dev/null | jq -r '.claudeAiOauth.subscriptionType // "unknown"' 2>/dev/null)
-    echo "  \u2705 Claude Code credentials found (plan: $SUB_TYPE)"
-
-    # Check for user:profile scope
-    HAS_PROFILE=$(security find-generic-password -s "Claude Code-credentials" -w 2>/dev/null | jq -r '.claudeAiOauth.scopes | if . then (. | index("user:profile") // -1) else -1 end' 2>/dev/null)
-    if [ "$HAS_PROFILE" = "-1" ] || [ "$HAS_PROFILE" = "null" ]; then
-        echo ""
-        echo "  \u26a0\ufe0f  Token may be missing 'user:profile' scope."
-        echo "     If the plugin shows errors, run:"
-        echo "       security delete-generic-password -s 'Claude Code-credentials'"
-        echo "       Then restart Claude Code to get a fresh token."
+chmod +x "$PLUGIN" 2>/dev/null
+LINK="$PLUGIN_DIR/claude-pulse.5m.sh"
+if [ ! -L "$LINK" ] && [ "$LINK" -ef "$PLUGIN" ]; then
+    say "✅ This folder is the plugins folder, so there is nothing to link"
+else
+    if [ -e "$LINK" ] && [ ! -L "$LINK" ]; then
+        fail "There is already a copy of the plugin at: $LINK" \
+            "It was not overwritten. Move it out of that folder, then run ./install.sh again."
     fi
+    ln -sfn "$PLUGIN" "$LINK" || fail "Could not link the plugin into: $PLUGIN_DIR"
+    say "✅ Plugin linked. Keep this folder: SwiftBar runs the script from here."
+fi
+
+# ─── Check the Claude Code login (read only) ─────────────────────
+
+if security find-generic-password -s "$KEYCHAIN_SERVICE" &>/dev/null; then
+    say "✅ Claude Code login found (the plugin only reads it)"
+    say "   If macOS asks whether 'security' may read it, allow it."
 elif [ -f "$HOME/.claude/.credentials.json" ]; then
-    echo "  \u2705 Claude Code credentials found (file)"
+    say "✅ Claude Code login found (file)"
 else
-    echo ""
-    echo "  \u26a0\ufe0f  No Claude Code credentials found."
-    echo "     Run 'claude' in terminal and log in first."
-    echo "     Then re-run this installer."
+    say "⚠️  No Claude Code login found. Run 'claude' and sign in." \
+        "    The menu bar shows ⚠ until you do."
 fi
 
-# \u2500\u2500\u2500 6. Launch SwiftBar \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+# ─── Start SwiftBar ──────────────────────────────────────────────
 
-if pgrep -x "SwiftBar" > /dev/null; then
-    echo "  \u2705 SwiftBar is running"
-    # Trigger a refresh by touching the plugin file
-    touch "$SWIFTBAR_PLUGIN_DIR/claude-pulse.5m.sh"
+if pgrep -x "SwiftBar" >/dev/null; then
+    say "✅ SwiftBar is running"
+    RESTART_HINT="quit SwiftBar, open it again, and"
 else
-    echo "  \U0001F680 Launching SwiftBar..."
-    open -a SwiftBar
-    sleep 3
+    open -a SwiftBar || fail "The plugin is linked, but SwiftBar did not open." \
+        "Open it from Applications."
+    say "✅ SwiftBar started"
+    RESTART_HINT=""
 fi
 
-# \u2500\u2500\u2500 Done \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
-
 echo ""
-echo "  \u2705 Claude Pulse installed!"
-echo ""
-echo "  Look for \u25c9 in your menu bar (might take a few seconds)."
-echo "  Click it to see your 5-hour and weekly usage."
-echo ""
-echo "  Refreshes automatically every 5 minutes."
-echo "  Click 'Refresh Now' in the dropdown for instant update."
+say "Installed. Look for ◉ in your menu bar."
+say "Not there? ${RESTART_HINT:+$RESTART_HINT }check System Settings > Menu Bar allows SwiftBar."
+say "More in README.md under Troubleshooting."
 echo ""

@@ -24,7 +24,7 @@ Claude Pulse sits in your macOS menu bar and shows your Claude subscription util
 - **Auto-refreshing** — updates every 5 minutes, with a 60-second API cache to stay respectful
 - **Refresh Now** — click to force an immediate update from the dropdown
 
-Click the `◉` icon in your menu bar for the full dropdown with all three bars, reset times, and plan info.
+Click the `◉` icon in your menu bar for the full dropdown: one bar per limit, reset times, and your plan.
 
 ### Color Thresholds
 
@@ -35,36 +35,53 @@ Click the `◉` icon in your menu bar for the full dropdown with all three bars,
 | 75–89% | 🟠 Orange | `#FF5722` |
 | 90–100% | 🔴 Red | `#F44336` |
 
+Grey means the number is not current:
+
+| Menu bar | Meaning |
+|----------|---------|
+| `◉ 42% ⚠` | The last refresh failed, or your login expired. This is the last known number |
+| `◉ ?` | The session figure can't be read, or the session has reset since the last good refresh |
+| `◉ ⚠` | Nothing to show yet. Open the dropdown for the reason |
+
 ## Why This Exists
 
 I wanted to see my Claude usage without opening a browser. Existing solutions are well-built native Swift apps — but I wanted something simpler. No Xcode. No compilation. No Gatekeeper prompts on unsigned binaries. Just a shell script you can read top to bottom in five minutes.
 
-This is the opposite end of the spectrum: a ~300-line bash script that runs on [SwiftBar](https://swiftbar.app), uses `jq` for JSON parsing, and reads credentials from your existing Claude Code installation. If it breaks, you fix it in a text editor.
+This is the opposite end of the spectrum: a bash script of a few hundred lines that runs on [SwiftBar](https://swiftbar.app), uses `jq` for JSON parsing, and reads credentials from your existing Claude Code installation. If it breaks, you fix it in a text editor.
 
 ## Prerequisites
 
-| Dependency | Why | Install |
+| Dependency | Why | How you get it |
 |-----------|-----|--------|
-| [Claude Code](https://docs.anthropic.com/en/docs/claude-code) | Provides the OAuth credentials (stored in macOS Keychain) | `npm install -g @anthropic-ai/claude-code`, then run `claude` and sign in |
-| [SwiftBar](https://swiftbar.app) | Renders the menu bar plugin | `brew install --cask swiftbar` |
-| [jq](https://jqlang.github.io/jq/) | Parses JSON responses | `brew install jq` |
+| [Claude Code](https://code.claude.com/docs/en/setup) | Its login is what the plugin reads (stored in macOS Keychain) | Install it, run `claude` and sign in |
+| [Homebrew](https://brew.sh) | Installs the two below, if you don't have them | Install it yourself |
+| [SwiftBar](https://swiftbar.app) | Puts the plugin in the menu bar | The installer adds it |
+| [jq](https://jqlang.org) | Reads the API's replies | The installer adds it (recent macOS already has it) |
+| python3 | Reads reset times | Comes with Apple's command line tools: `xcode-select --install` |
 
-> **You must have signed in to Claude Code at least once.** The script reads OAuth tokens from the macOS Keychain entry created by Claude Code.
+> **Sign in to Claude Code first.** Without its login there is nothing to show.
 
 ## Install
 
 ```bash
 git clone https://github.com/G-biggy/claude-pulse-mac.git
 cd claude-pulse-mac
-chmod +x install.sh
 ./install.sh
 ```
 
-The installer checks for dependencies, symlinks the plugin into your SwiftBar plugins directory, and verifies that credentials are accessible.
+The installer installs SwiftBar and jq if they are missing, links the plugin into your SwiftBar plugins folder, and checks that there is a Claude Code login. It's safe to run again.
 
-If SwiftBar has never been opened on your machine, macOS will show a security dialog on first launch — click **Allow**.
+**Keep the folder.** SwiftBar runs the script from it, so moving or deleting it removes Pulse from the menu bar. If you move it, run `./install.sh` again.
 
-Look for `◉` in your menu bar. That's it.
+If macOS asks whether to open SwiftBar, or whether `security` may read `Claude Code-credentials`, allow it. Then look for `◉` in your menu bar.
+
+## Update
+
+```bash
+git pull
+```
+
+If you downloaded a zip instead, run `./install.sh` from the new folder.
 
 ## Uninstall
 
@@ -72,19 +89,19 @@ Look for `◉` in your menu bar. That's it.
 ./uninstall.sh
 ```
 
-Removes the symlink from the SwiftBar plugins directory. Does not touch SwiftBar itself or your credentials.
+Removes the link from SwiftBar and the cached usage numbers. It does not touch SwiftBar or your Claude Code login.
 
 ## How It Works
 
 1. Reads your Claude Code OAuth token from macOS Keychain
 2. Calls Anthropic’s usage API
-3. Caches the response for 60 seconds
+3. Caches each good reply and reuses it for 60 seconds
 4. Formats the data as a SwiftBar menu bar plugin
 5. Auto-refreshes every 5 minutes
 6. Never refreshes the token or writes to the Keychain. Claude Code owns its login; if the token has expired, the menu shows the last known numbers and asks you to open Claude Code
 7. Marks old numbers as old: if a refresh fails, the menu bar turns grey with `⚠`, and a limit that has reset since shows `?`. After a rate limit it waits at least 10 minutes before asking again, longer if it keeps happening
 
-No tokens are stored outside of macOS Keychain. No data is sent anywhere except Anthropic’s API.
+The plugin never saves your token, and sends it nowhere except Anthropic’s API.
 
 ## API Details
 
@@ -105,8 +122,8 @@ Edit the top of `claude-pulse.5m.sh` to change:
 
 | Variable | Default | What It Does |
 |----------|---------|-------------|
-| `CACHE_MAX_AGE` | `60` | Seconds between API calls |
-| Filename `5m` suffix | `5m` | SwiftBar refresh interval (rename to `1m`, `10m`, etc.) |
+| `CACHE_MAX_AGE` | `60` | Seconds a reply is reused before asking again |
+| Filename `5m` suffix | `5m` | SwiftBar refresh interval (rename the link in your plugins folder to `1m`, `10m`, etc.; delete it by hand before reinstalling or uninstalling) |
 
 ## Project Structure
 
@@ -115,33 +132,44 @@ claude-pulse-mac/
 ├── claude-pulse.5m.sh   # The plugin script (this is the whole thing)
 ├── install.sh           # One-command installer
 ├── uninstall.sh         # Clean removal
+├── tests/               # run.sh (plugin), install.sh (installer)
 ├── LICENSE              # MIT
 └── README.md
 ```
 
 ## Security Notes
 
-- OAuth tokens are read from macOS Keychain — never stored in plain text files
+- The token is read from macOS Keychain (or from Claude Code’s own `~/.claude/.credentials.json` if it uses that) and the plugin keeps no copy
 - The token is never transmitted anywhere except directly to Anthropic’s servers over HTTPS
-- No analytics, no tracking, no telemetry — the script talks to exactly one domain: `anthropic.com`
+- No analytics, no tracking, no telemetry — the script talks to one host: `api.anthropic.com`
 - API responses are cached at `~/Library/Caches/claude-pulse/`, readable only by your account, and reused for 60 seconds
 
 ## Troubleshooting
 
-**◉ shows a warning icon**
-Make sure Claude Code is installed and you’re logged in: `claude login`
+### No ◉ in the menu bar
 
-**"Token expired" persists**
-The access token expires every ~8 hours and only Claude Code refreshes it. Open Claude Code (or run `claude`) and the next refresh picks up the new token.
+Pulse can be running while macOS hides it. Check these in order:
 
-**Menu bar shows nothing**
-Make sure SwiftBar is running and its plugins directory matches where the symlink was created. Check `~/Library/Application Support/SwiftBar/plugins/`.
+1. **SwiftBar is running.** Open it from Applications.
+2. **macOS allows it in the menu bar** (macOS 26 and later). Go to System Settings > Menu Bar, find **Allow in the Menu Bar**, and switch SwiftBar on.
+3. **It isn't behind the notch.** On a MacBook with a notch and a full menu bar, icons that don't fit are not shown. Quit a few menu bar apps, then hold Command and drag `◉` towards the clock.
+4. **SwiftBar is looking in the right folder.** SwiftBar’s settings show its plugins folder, which should contain `claude-pulse.5m.sh`. If not, run `./install.sh` again.
 
-**Token scope error**
-```bash
-security delete-generic-password -s "Claude Code-credentials"
-# Quit all Claude Code instances, then restart Claude Code
-```
+### Signed out of Claude Code (v1.5 and earlier)
+
+Versions up to v1.5 renewed Claude Code’s login themselves. To save it they deleted the Keychain entry and wrote a new one, so a failure could leave you signed out. Update to a newer version, which only reads the login. If you were signed out, run `claude` and sign in again.
+
+### ◉ shows a warning
+
+Open the dropdown: it says why. If it mentions credentials or an expired token, run `claude`. The token lasts a few hours and only Claude Code renews it; the next refresh picks up the new one.
+
+### Rate limited
+
+Pulse waits at least 10 minutes before asking again, longer if it keeps happening. **Refresh Now** respects the wait.
+
+### Token scope error
+
+Sign out and in again inside Claude Code: run `claude`, type `/logout`, then `/login`. This signs you out of Claude Code until you finish signing in.
 
 ## Acknowledgments
 
